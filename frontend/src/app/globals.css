@@ -1,0 +1,162 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body {
+  height: 100%;
+  background-color: #f7f5ee;
+  color: #1c1917;
+}
+
+/* Pulsing radar marker animations (RGBYO: Green Safe, Orange Alert, Red Breach) */
+@keyframes pulse-ring-safe {
+  0% {
+    transform: scale(0.8);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+}
+
+@keyframes pulse-ring-orange {
+  0% {
+    transform: scale(0.8);
+    opacity: 0.85;
+  }
+  100% {
+    transform: scale(2.7);
+    opacity: 0;
+  }
+}
+
+@keyframes pulse-ring-breach {
+  0% {
+    transform: scale(0.8);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(3.1);
+    opacity: 0;
+  }
+}
+
+.tracker-marker-wrap {
+  position: relative;
+  width: 24px;
+  height: 24px;
+}
+
+.tracker-pulse-safe {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background-color: rgba(22, 163, 74, 0.45);
+  animation: pulse-ring-safe 2s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
+}
+
+.tracker-pulse-orange {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background-color: rgba(249, 115, 22, 0.65);
+  animation: pulse-ring-orange 1.4s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
+}
+
+.tracker-pulse-breach {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background-color: rgba(220, 38, 38, 0.75);
+  animation: pulse-ring-breach 0.9s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
+}
+
+.tracker-core-safe {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background-color: #16a34a;
+  border: 2.5px solid #fcfbf7;
+  box-shadow: 0 0 10px rgba(22, 163, 74, 0.7);
+}
+
+.tracker-core-orange {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background-color: #ea580c;
+  border: 2.5px solid #fcfbf7;
+  box-shadow: 0 0 12px rgba(234, 88, 12, 0.85);
+}
+
+.tracker-core-breach {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background-color: #dc2626;
+  border: 2.5px solid #fcfbf7;
+  box-shadow: 0 0 14px rgba(220, 38, 38, 0.95);
+}
+
+/* Minimalist Eggshell styling for Leaflet & Geoman controls */
+.leaflet-container {
+  background: #efeadd;
+  font-family: inherit;
+}
+
+.leaflet-popup-content-wrapper,
+.leaflet-popup-tip {
+  background: #fcfbf7;
+  color: #1c1917;
+  border: 1px solid #e3dec9;
+  box-shadow: 0 8px 24px rgba(28, 25, 23, 0.12);
+}
+
+.leaflet-bar a,
+.leaflet-pm-toolbar .leaflet-buttons-control-button {
+  background-color: #fcfbf7 !important;
+  color: #1c1917 !important;
+  border-color: #d6d0ba !important;
+}
+
+.leaflet-bar a:hover,
+.leaflet-pm-toolbar .leaflet-buttons-control-button:hover {
+  background-color: #efece2 !important;
+}
+
+.leaflet-pm-actions-container .leaflet-pm-action {
+  background-color: #fcfbf7 !important;
+  color: #1c1917 !important;
+  border-color: #d6d0ba !important;
+}
+
+.graticule-label {
+  background: rgba(252, 251, 247, 0.88);
+  color: #2563eb;
+  border: 1px solid rgba(37, 99, 235, 0.25);
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.leaflet-control-scale-line {
+  background: rgba(252, 251, 247, 0.9) !important;
+  color: #1c1917 !important;
+  border-color: #a8a29e !important;
+  font-size: 10px !important;
+}
