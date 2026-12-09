@@ -4,7 +4,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "GeoSentinel | IoT Geofencing",
   description:
-    "Real-time ESP32 + Browser GPS geofencing dashboard backed by Supabase PostGIS and Realtime.",
+    "Real-time ESP32 + NEO-6M GPS geofencing dashboard backed by Supabase PostGIS and Realtime.",
 };
 
 export default function RootLayout({

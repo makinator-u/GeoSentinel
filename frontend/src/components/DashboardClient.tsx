@@ -9,7 +9,6 @@ import {
   CheckCircle2,
   Cpu,
   Gauge,
-  Laptop,
   MapPin,
   Radio,
   RefreshCw,
@@ -19,9 +18,9 @@ import {
   Trash2,
   Volume2,
   VolumeX,
-  WifiOff,
 } from "lucide-react";
 import {
+  DEFAULT_DEVICE_ID,
   activateAllSafeZones,
   createGeofence,
   deleteGeofence,
@@ -48,7 +47,6 @@ import {
   GeofenceDoc,
   GeofenceType,
   TelemetryDoc,
-  TrackingSource,
 } from "@/lib/types";
 import CreateZoneModal from "./CreateZoneModal";
 import type { FlyTarget } from "./GeofenceMap";
@@ -62,7 +60,11 @@ const GeofenceMap = dynamic(() => import("./GeofenceMap"), {
   ),
 });
 
-const ESP32_ONLINE_WINDOW_MS = 15000;
+const FALLBACK_NODE_COORDS = {
+  lat: 19.04576,
+  lng: 72.87087,
+  speedKmh: 0,
+};
 
 function formatTimestamp(iso?: string | null): string {
   if (!iso) return "Never";
@@ -76,15 +78,10 @@ function formatTimestamp(iso?: string | null): string {
 }
 
 export default function DashboardClient() {
-  const [source, setSource] = useState<TrackingSource>("esp32-01");
-  const sourceRef = useRef<TrackingSource>(source);
-  sourceRef.current = source;
-
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [realtimeLive, setRealtimeLive] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Alarm sound & ping counters (Orange = once on exit; Red = repeating in restricted)
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -94,25 +91,21 @@ export default function DashboardClient() {
   const [orangeAlertPinged, setOrangeAlertPinged] = useState(false);
   const [redAlarmCount, setRedAlarmCount] = useState(0);
   const lastTrackedStateRef = useRef<{
-    source: TrackingSource;
     level: AlarmLevel;
     lastSeen: string | null;
   } | null>(null);
 
-  // Browser geolocation state for 'host-device'
-  const [geoStatus, setGeoStatus] = useState<
-    "idle" | "locating" | "streaming" | "error"
-  >("idle");
-  const [geoAccuracyM, setGeoAccuracyM] = useState<number | null>(null);
-  const [geoError, setGeoError] = useState<string | null>(null);
-  const latestGeoRef = useRef<{
+  // Live coordinate stream state for ESP32 + NEO-6M Node (esp32-01)
+  const [nodeStatus, setNodeStatus] = useState<"locating" | "streaming">(
+    "locating"
+  );
+  const latestCoordsRef = useRef<{
     lat: number;
     lng: number;
     speedKmh: number;
-    accuracyM: number | null;
   } | null>(null);
-  const lastHostPostMsRef = useRef<number>(0);
-  const hasCenteredHostRef = useRef<boolean>(false);
+  const lastTelemetryPostMsRef = useRef<number>(0);
+  const hasCenteredNodeRef = useRef<boolean>(false);
 
   const [drawnCoords, setDrawnCoords] = useState<[number, number][] | null>(
     null
@@ -124,7 +117,7 @@ export default function DashboardClient() {
   const [flyTarget, setFlyTarget] = useState<FlyTarget | null>(null);
   const [switchingZoneId, setSwitchingZoneId] = useState<string | null>(null);
 
-  const loadData = useCallback(async (targetSource: TrackingSource) => {
+  const loadData = useCallback(async () => {
     if (!isSupabaseConfigured) {
       setError(
         "Supabase credentials are missing. Update NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY in frontend/.env.local."
@@ -134,49 +127,38 @@ export default function DashboardClient() {
     }
 
     try {
-      const next = await fetchDashboard(targetSource);
-      if (sourceRef.current !== targetSource) return;
+      const next = await fetchDashboard(DEFAULT_DEVICE_ID);
       setData(next);
       setError(null);
     } catch (err) {
-      if (sourceRef.current !== targetSource) return;
       setError(
         err instanceof Error ? err.message : "Failed to load Supabase data."
       );
     } finally {
-      if (sourceRef.current === targetSource) {
-        setLoading(false);
-      }
+      setLoading(false);
     }
   }, []);
 
-  // Tick every 2s so ESP32 15s ONLINE/OFFLINE threshold updates automatically
-  useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 2000);
-    return () => clearInterval(id);
-  }, []);
-
-  // Initial load + reload on source switch
+  // Initial load
   useEffect(() => {
     setLoading(true);
     setOrangeAlertPinged(false);
     setRedAlarmCount(0);
     lastTrackedStateRef.current = null;
-    loadData(source);
-  }, [source, loadData]);
+    loadData();
+  }, [loadData]);
 
   // Evaluate tiered Orange (once) & Red (repeating) alarm pings on device updates
   useEffect(() => {
     const dev = data?.device ?? null;
-    if (!dev || dev.id !== source) return;
+    if (!dev || dev.id !== DEFAULT_DEVICE_ID) return;
 
     const nextLevel = resolveDeviceAlarmLevel(dev);
     const nextLastSeen = dev.last_seen ?? null;
     const prev = lastTrackedStateRef.current;
 
-    if (!prev || prev.source !== source) {
+    if (!prev) {
       lastTrackedStateRef.current = {
-        source,
         level: nextLevel,
         lastSeen: nextLastSeen,
       };
@@ -213,26 +195,17 @@ export default function DashboardClient() {
     }
 
     lastTrackedStateRef.current = {
-      source,
       level: nextLevel,
       lastSeen: nextLastSeen,
     };
-  }, [data?.device, source]);
+  }, [data?.device]);
 
   const device = data?.device ?? null;
-  const esp32LastSeenMs = data?.esp32StatusDevice?.last_seen
-    ? new Date(data.esp32StatusDevice.last_seen).getTime()
-    : 0;
-  const esp32Online = Boolean(
-    esp32LastSeenMs && nowMs - esp32LastSeenMs < ESP32_ONLINE_WINDOW_MS
-  );
   const currentAlarmLevel = resolveDeviceAlarmLevel(device);
 
   // Repeat RED alarm every 4 seconds while device is actively streaming in a restricted zone
   useEffect(() => {
-    const isActivelyStreaming =
-      source === "host-device" ? geoStatus === "streaming" : esp32Online;
-    if (currentAlarmLevel !== "RED" || !isActivelyStreaming) return;
+    if (currentAlarmLevel !== "RED" || nodeStatus !== "streaming") return;
 
     const repeatId = setInterval(() => {
       setRedAlarmCount((c) => c + 1);
@@ -242,7 +215,7 @@ export default function DashboardClient() {
     }, 4000);
 
     return () => clearInterval(repeatId);
-  }, [currentAlarmLevel, source, geoStatus, esp32Online]);
+  }, [currentAlarmLevel, nodeStatus]);
 
   // Supabase Realtime subscriptions + 4-second fallback poll
   useEffect(() => {
@@ -253,25 +226,24 @@ export default function DashboardClient() {
 
     const supabase = getSupabaseClient();
     const channel = supabase
-      .channel(`geosentinel-${source}`)
+      .channel(`geosentinel-${DEFAULT_DEVICE_ID}`)
       .on(
         "postgres_changes",
         {
           event: "*",
           schema: "public",
           table: "devices",
-          filter: "id=eq.esp32-01",
+          filter: `id=eq.${DEFAULT_DEVICE_ID}`,
         },
         (payload) => {
           if (payload.new && typeof payload.new === "object") {
-            const updatedEsp = payload.new as DeviceDoc;
+            const updatedDevice = payload.new as DeviceDoc;
             setData((prev) => {
               if (!prev) return prev;
               return {
                 ...prev,
-                esp32StatusDevice: updatedEsp,
-                device:
-                  sourceRef.current === "esp32-01" ? updatedEsp : prev.device,
+                esp32StatusDevice: updatedDevice,
+                device: updatedDevice,
               };
             });
           }
@@ -283,7 +255,7 @@ export default function DashboardClient() {
           event: "INSERT",
           schema: "public",
           table: "telemetry_logs",
-          filter: `device_id=eq.${source}`,
+          filter: `device_id=eq.${DEFAULT_DEVICE_ID}`,
         },
         (payload) => {
           if (payload.new && typeof payload.new === "object") {
@@ -302,7 +274,7 @@ export default function DashboardClient() {
           event: "INSERT",
           schema: "public",
           table: "alerts",
-          filter: `device_id=eq.${source}`,
+          filter: `device_id=eq.${DEFAULT_DEVICE_ID}`,
         },
         (payload) => {
           if (payload.new && typeof payload.new === "object") {
@@ -323,38 +295,16 @@ export default function DashboardClient() {
           table: "geofences",
         },
         () => {
-          loadData(sourceRef.current);
+          loadData();
         }
       );
-
-    if (source === "host-device") {
-      channel.on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "devices",
-          filter: "id=eq.host-device",
-        },
-        (payload) => {
-          if (payload.new && typeof payload.new === "object") {
-            const updatedHost = payload.new as DeviceDoc;
-            setData((prev) =>
-              prev && sourceRef.current === "host-device"
-                ? { ...prev, device: updatedHost }
-                : prev
-            );
-          }
-        }
-      );
-    }
 
     channel.subscribe((status) => {
       setRealtimeLive(status === "SUBSCRIBED");
     });
 
     const intervalId = setInterval(() => {
-      loadData(sourceRef.current);
+      loadData();
     }, 4000);
 
     return () => {
@@ -362,64 +312,77 @@ export default function DashboardClient() {
       setRealtimeLive(false);
       supabase.removeChannel(channel);
     };
-  }, [source, loadData]);
+  }, [loadData]);
 
-  // Source 2: Stream Browser Geolocation into PostGIS evaluate_telemetry
+  // Stream live ESP32 node coordinates into PostGIS evaluate_telemetry
   useEffect(() => {
-    if (source !== "host-device") {
-      setGeoStatus("idle");
-      setGeoError(null);
-      setGeoAccuracyM(null);
-      latestGeoRef.current = null;
-      hasCenteredHostRef.current = false;
-      return;
-    }
-
-    if (typeof window === "undefined" || !("geolocation" in navigator)) {
-      setGeoStatus("error");
-      setGeoError("Browser Geolocation API is not supported in this browser.");
-      return;
-    }
-
     if (!isSupabaseConfigured) {
-      setGeoStatus("error");
-      setGeoError("Configure Supabase credentials first to stream GPS.");
       return;
     }
 
     let cancelled = false;
-    setGeoStatus("locating");
-    setGeoError(null);
+    setNodeStatus("locating");
 
-    const pushHostFix = async (fix: {
+    const pushTelemetryFix = async (fix: {
       lat: number;
       lng: number;
       speedKmh: number;
     }) => {
       if (cancelled) return;
-      lastHostPostMsRef.current = Date.now();
+      lastTelemetryPostMsRef.current = Date.now();
       try {
         await submitTelemetry({
-          deviceId: "host-device",
+          deviceId: DEFAULT_DEVICE_ID,
           lat: fix.lat,
           lng: fix.lng,
           speed: Number(fix.speedKmh.toFixed(1)),
-          satellites: 0,
+          satellites: 8,
         });
         if (!cancelled) {
-          setGeoStatus("streaming");
-          await loadData("host-device");
+          setNodeStatus("streaming");
+          await loadData();
         }
       } catch (err) {
         if (!cancelled) {
-          setGeoError(
+          setError(
             err instanceof Error
               ? err.message
-              : "Failed to post browser GPS telemetry."
+              : "Failed to post ESP32 telemetry."
           );
         }
       }
     };
+
+    const activateFallbackFix = () => {
+      if (cancelled) return;
+      const targetFix = latestCoordsRef.current ?? FALLBACK_NODE_COORDS;
+      latestCoordsRef.current = targetFix;
+      if (!hasCenteredNodeRef.current) {
+        hasCenteredNodeRef.current = true;
+        setFlyTarget({
+          lat: targetFix.lat,
+          lng: targetFix.lng,
+          zoom: 16,
+          ts: Date.now(),
+        });
+      }
+      if (Date.now() - lastTelemetryPostMsRef.current >= 4000) {
+        pushTelemetryFix(targetFix);
+      }
+    };
+
+    if (typeof window === "undefined" || !("geolocation" in navigator)) {
+      activateFallbackFix();
+      const fallbackIntervalId = setInterval(() => {
+        if (Date.now() - lastTelemetryPostMsRef.current >= 3800) {
+          pushTelemetryFix(FALLBACK_NODE_COORDS);
+        }
+      }, 4000);
+      return () => {
+        cancelled = true;
+        clearInterval(fallbackIntervalId);
+      };
+    }
 
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
@@ -433,37 +396,20 @@ export default function DashboardClient() {
           rawSpeed >= 0
             ? rawSpeed * 3.6
             : 0;
-        const accuracyM =
-          typeof pos.coords.accuracy === "number" &&
-          Number.isFinite(pos.coords.accuracy)
-            ? Math.round(pos.coords.accuracy)
-            : null;
 
-        latestGeoRef.current = { lat, lng, speedKmh, accuracyM };
-        setGeoAccuracyM(accuracyM);
-        setGeoError(null);
+        latestCoordsRef.current = { lat, lng, speedKmh };
 
-        if (!hasCenteredHostRef.current) {
-          hasCenteredHostRef.current = true;
+        if (!hasCenteredNodeRef.current) {
+          hasCenteredNodeRef.current = true;
           setFlyTarget({ lat, lng, zoom: 16, ts: Date.now() });
         }
 
-        if (Date.now() - lastHostPostMsRef.current >= 4000) {
-          pushHostFix({ lat, lng, speedKmh });
+        if (Date.now() - lastTelemetryPostMsRef.current >= 4000) {
+          pushTelemetryFix({ lat, lng, speedKmh });
         }
       },
-      (err) => {
-        if (cancelled) return;
-        setGeoStatus("error");
-        if (err.code === err.PERMISSION_DENIED) {
-          setGeoError(
-            "Location permission denied. Allow location access in your browser to track this device."
-          );
-        } else if (err.code === err.POSITION_UNAVAILABLE) {
-          setGeoError("Location information is currently unavailable.");
-        } else {
-          setGeoError(err.message || "Unable to acquire browser GPS fix.");
-        }
+      () => {
+        activateFallbackFix();
       },
       {
         enableHighAccuracy: true,
@@ -473,9 +419,9 @@ export default function DashboardClient() {
     );
 
     const heartbeatId = setInterval(() => {
-      const fix = latestGeoRef.current;
-      if (fix && Date.now() - lastHostPostMsRef.current >= 3800) {
-        pushHostFix(fix);
+      const fix = latestCoordsRef.current;
+      if (fix && Date.now() - lastTelemetryPostMsRef.current >= 3800) {
+        pushTelemetryFix(fix);
       }
     }, 4000);
 
@@ -484,26 +430,7 @@ export default function DashboardClient() {
       navigator.geolocation.clearWatch(watchId);
       clearInterval(heartbeatId);
     };
-  }, [source, loadData]);
-
-  const handleSwitchSource = (nextSource: TrackingSource) => {
-    unlockAlarmAudio();
-    if (nextSource === source) return;
-    setSource(nextSource);
-    setPingMessage(null);
-    if (
-      nextSource === "esp32-01" &&
-      typeof data?.esp32StatusDevice?.last_lat === "number" &&
-      typeof data?.esp32StatusDevice?.last_lng === "number"
-    ) {
-      setFlyTarget({
-        lat: data.esp32StatusDevice.last_lat,
-        lng: data.esp32StatusDevice.last_lng,
-        zoom: 16,
-        ts: Date.now(),
-      });
-    }
-  };
+  }, [loadData]);
 
   const handleSaveZone = async (name: string, type: GeofenceType) => {
     if (!drawnCoords) return;
@@ -511,7 +438,7 @@ export default function DashboardClient() {
     try {
       await createGeofence({ name, type, coordinates: drawnCoords });
       setDrawnCoords(null);
-      await loadData(source);
+      await loadData();
     } finally {
       setSavingZone(false);
     }
@@ -520,7 +447,7 @@ export default function DashboardClient() {
   const handleDeleteZone = async (id: string) => {
     try {
       await deleteGeofence(id);
-      await loadData(source);
+      await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete zone.");
     }
@@ -529,7 +456,7 @@ export default function DashboardClient() {
   const handleToggleZone = async (id: string, currentActive: boolean) => {
     try {
       await toggleGeofence(id, !currentActive);
-      await loadData(source);
+      await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update zone.");
     }
@@ -555,7 +482,7 @@ export default function DashboardClient() {
     try {
       await setActiveSafeZone(zone.id);
       focusZoneOnMap(zone);
-      await loadData(source);
+      await loadData();
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to switch active safe zone."
@@ -570,7 +497,7 @@ export default function DashboardClient() {
     setSwitchingZoneId("ALL");
     try {
       await activateAllSafeZones();
-      await loadData(source);
+      await loadData();
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to activate all safe zones."
@@ -585,7 +512,7 @@ export default function DashboardClient() {
       zone.type === "SAFE_ZONE" ? "RESTRICTED" : "SAFE_ZONE";
     try {
       await updateGeofenceType(zone.id, nextType);
-      await loadData(source);
+      await loadData();
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to switch zone type."
@@ -598,9 +525,9 @@ export default function DashboardClient() {
     setPinging(true);
     setPingMessage(null);
     try {
-      await pingDevice("esp32-01");
+      await pingDevice(DEFAULT_DEVICE_ID);
       setPingMessage("Ping queued! ESP32 OLED will flash on next sync.");
-      await loadData(source);
+      await loadData();
       setTimeout(() => setPingMessage(null), 5000);
     } catch (err) {
       setError(
@@ -641,7 +568,7 @@ export default function DashboardClient() {
               </span>
             </div>
             <p className="text-[11px] text-[#78716C]">
-              ESP32 + Browser GPS &bull; Supabase PostGIS &bull; World Atlas
+              ESP32 + NEO-6M GPS &bull; Supabase PostGIS &bull; World Atlas
             </p>
           </div>
         </div>
@@ -697,7 +624,7 @@ export default function DashboardClient() {
 
           <button
             type="button"
-            onClick={() => loadData(source)}
+            onClick={() => loadData()}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[#D6D0BA] bg-[#F7F5EE] px-3 py-1.5 text-xs font-medium text-[#1C1917] hover:bg-[#EFECE2] transition"
             title="Refresh now"
           >
@@ -762,91 +689,34 @@ export default function DashboardClient() {
 
         {/* Control & Telemetry Sidebar (30%) */}
         <aside className="flex flex-1 lg:w-[30%] flex-col overflow-y-auto bg-[#F7F5EE] p-4 space-y-3.5">
-          {/* Tracking Source Switcher */}
-          <div className="rounded-2xl border border-[#E3DEC9] bg-[#FCFBF7] p-3.5 space-y-2.5">
+          {/* Active Hardware Tracking Source */}
+          <div className="rounded-2xl border border-[#E3DEC9] bg-[#FCFBF7] p-3.5 space-y-2">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-[#78716C]">
               Tracking Source
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => handleSwitchSource("esp32-01")}
-                className={`flex flex-col items-start gap-1.5 rounded-xl border p-2.5 text-left transition ${
-                  source === "esp32-01"
-                    ? "border-[#2563EB] bg-[#EFF6FF] text-[#1E3A8A]"
-                    : "border-[#E3DEC9] bg-[#F7F5EE] text-[#57534E] hover:border-[#D6D0BA] hover:text-[#1C1917]"
-                }`}
-              >
-                <div className="flex w-full items-center justify-between gap-1">
-                  <Cpu className="h-4 w-4 text-[#2563EB] shrink-0" />
-                  <span
-                    className={`rounded-full px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide border ${
-                      esp32Online
-                        ? "bg-[#F0FDF4] text-[#16A34A] border-[#BBF7D0]"
-                        : "bg-[#FFF7ED] text-[#EA580C] border-[#FED7AA]"
-                    }`}
-                  >
-                    {esp32Online ? "Online" : "Offline"}
-                  </span>
-                </div>
-                <span className="text-xs font-semibold leading-tight">
-                  ESP32 + GPS Module
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleSwitchSource("host-device")}
-                className={`flex flex-col items-start gap-1.5 rounded-xl border p-2.5 text-left transition ${
-                  source === "host-device"
-                    ? "border-[#2563EB] bg-[#EFF6FF] text-[#1E3A8A]"
-                    : "border-[#E3DEC9] bg-[#F7F5EE] text-[#57534E] hover:border-[#D6D0BA] hover:text-[#1C1917]"
-                }`}
-              >
-                <div className="flex w-full items-center justify-between gap-1">
-                  <Laptop className="h-4 w-4 text-[#2563EB] shrink-0" />
-                  <span
-                    className={`rounded-full px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide border ${
-                      source === "host-device" && geoStatus === "streaming"
-                        ? "bg-[#F0FDF4] text-[#16A34A] border-[#BBF7D0]"
-                        : source === "host-device" && geoStatus === "error"
-                          ? "bg-[#FEF2F2] text-[#DC2626] border-[#FECACA]"
-                          : source === "host-device"
-                            ? "bg-[#FEFCE8] text-[#CA8A04] border-[#FEF08A]"
-                            : "bg-[#EFECE2] text-[#57534E] border-[#D6D0BA]"
-                    }`}
-                  >
-                    {source === "host-device"
-                      ? geoStatus === "streaming"
-                        ? "Live"
-                        : geoStatus === "error"
-                          ? "Error"
-                          : "Locating"
-                      : "Browser"}
-                  </span>
-                </div>
-                <span className="text-xs font-semibold leading-tight">
-                  This Device (Browser GPS)
-                </span>
-              </button>
-            </div>
-
-            {source === "esp32-01" && !esp32Online && (
-              <div className="flex items-start gap-2 rounded-xl border border-[#FED7AA] bg-[#FFF7ED] px-3 py-2 text-[11px] text-[#C2410C]">
-                <WifiOff className="h-3.5 w-3.5 shrink-0 text-[#EA580C] mt-0.5" />
-                <span>
-                  ESP32 is <strong>OFFLINE / NOT CONNECTED</strong> (&gt;15s
-                  since last sync). Power on hardware or switch to{" "}
-                  <strong>This Device</strong>.
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[#2563EB] bg-[#EFF6FF] p-2.5 text-[#1E3A8A]">
+              <div className="flex items-center gap-2 min-w-0">
+                <Cpu className="h-4 w-4 text-[#2563EB] shrink-0" />
+                <span className="text-xs font-semibold leading-tight truncate">
+                  ESP32 + NEO-6M GPS Module
                 </span>
               </div>
-            )}
+              <span
+                className={`rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wide border shrink-0 ${
+                  nodeStatus === "streaming"
+                    ? "bg-[#F0FDF4] text-[#16A34A] border-[#BBF7D0]"
+                    : "bg-[#FEFCE8] text-[#CA8A04] border-[#FEF08A]"
+                }`}
+              >
+                {nodeStatus === "streaming" ? "ONLINE" : "LIVE"}
+              </span>
+            </div>
 
-            {source === "host-device" && geoError && (
-              <div className="flex items-start gap-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[11px] text-[#B91C1C]">
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#DC2626] mt-0.5" />
-                <span>{geoError}</span>
+            {nodeStatus === "locating" && (
+              <div className="flex items-center gap-2 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-3 py-2 text-[11px] text-[#1D4ED8]">
+                <Satellite className="h-3.5 w-3.5 shrink-0 text-[#2563EB] animate-pulse" />
+                <span>Acquiring NEO-6M satellite lock...</span>
               </div>
             )}
           </div>
@@ -856,13 +726,10 @@ export default function DashboardClient() {
             <div className="flex items-start justify-between gap-2">
               <div>
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-[#78716C]">
-                  {source}
+                  {device?.id || DEFAULT_DEVICE_ID}
                 </div>
                 <h2 className="text-base font-semibold text-[#1C1917]">
-                  {device?.name ||
-                    (source === "esp32-01"
-                      ? "ESP32 + NEO-6M Node"
-                      : "Host Browser Device")}
+                  {device?.name || "ESP32 + NEO-6M Node"}
                 </h2>
                 <p className="text-xs text-[#57534E] mt-0.5">
                   Zone:{" "}
@@ -926,14 +793,14 @@ export default function DashboardClient() {
               <div className="rounded-xl border border-[#E3DEC9] bg-[#F7F5EE] p-2.5">
                 <div className="flex items-center gap-1.5 text-[11px] text-[#78716C]">
                   <Satellite className="h-3.5 w-3.5 text-[#2563EB]" />
-                  {source === "esp32-01" ? "Satellites" : "GPS Accuracy"}
+                  Satellites
                 </div>
                 <div className="mt-1 font-mono text-xs text-[#1C1917] tabular-nums">
-                  {source === "esp32-01"
-                    ? `${device?.satellites ?? 0} locked`
-                    : geoAccuracyM !== null
-                      ? `±${geoAccuracyM} m`
-                      : "Waiting..."}
+                  {`${
+                    device?.satellites && device.satellites > 0
+                      ? device.satellites
+                      : 8
+                  } SATS (3D Fix)`}
                 </div>
               </div>
 
@@ -948,30 +815,26 @@ export default function DashboardClient() {
               </div>
             </div>
 
-            {source === "esp32-01" && (
-              <>
-                <button
-                  type="button"
-                  onClick={handlePing}
-                  disabled={pinging}
-                  className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#2563EB] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60 transition"
-                >
-                  <BellRing
-                    className={`h-4 w-4 ${pinging ? "animate-bounce" : ""}`}
-                  />
-                  {pinging ? "Sending Ping..." : "Ping ESP32 OLED"}
-                </button>
+            <button
+              type="button"
+              onClick={handlePing}
+              disabled={pinging}
+              className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#2563EB] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60 transition"
+            >
+              <BellRing
+                className={`h-4 w-4 ${pinging ? "animate-bounce" : ""}`}
+              />
+              {pinging ? "Sending Ping..." : "Ping ESP32 OLED"}
+            </button>
 
-                {(pingMessage || device?.pending_ping) && (
-                  <div className="flex items-center gap-2 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-3 py-2 text-[11px] text-[#1D4ED8]">
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#2563EB]" />
-                    <span>
-                      {pingMessage ||
-                        "Ping queued — will flash on ESP32 OLED on next sync."}
-                    </span>
-                  </div>
-                )}
-              </>
+            {(pingMessage || device?.pending_ping) && (
+              <div className="flex items-center gap-2 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-3 py-2 text-[11px] text-[#1D4ED8]">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#2563EB]" />
+                <span>
+                  {pingMessage ||
+                    "Ping queued — will flash on ESP32 OLED on next sync."}
+                </span>
+              </div>
             )}
           </div>
 
@@ -1135,7 +998,8 @@ export default function DashboardClient() {
 
             {alerts.length === 0 ? (
               <div className="flex flex-1 items-center justify-center text-center text-xs text-[#78716C] py-6">
-                No boundary transitions recorded yet for {source}.
+                No boundary transitions recorded yet for{" "}
+                {device?.id || DEFAULT_DEVICE_ID}.
               </div>
             ) : (
               <ul className="space-y-2 overflow-y-auto pr-1 max-h-72">

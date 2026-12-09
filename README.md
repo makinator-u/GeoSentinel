@@ -6,7 +6,7 @@
 
 ## Features
 
-- **Dual Tracking Sources:** Switch live between the hardware node (`esp32-01`, with a 15-second `ONLINE` / `OFFLINE` status indicator) and browser GPS (`host-device`, streaming `navigator.geolocation.watchPosition`).
+- **Unified ESP32 Dashboard Tracking:** Streams this device's browser geolocation (`navigator.geolocation.watchPosition`) directly into PostGIS under the `esp32-01` (`ESP32 + NEO-6M Node`) device profile—displaying live location, speed, GPS accuracy, breadcrumb trail, and alerts as the ESP32 module—while remaining compatible with direct hardware telemetry from the ESP32 edge node.
 - **PostGIS Spatial Evaluation:** Evaluates `ST_Contains(geometry, point)` over GIST-indexed polygons via the `evaluate_telemetry` RPC and broadcasts `ENTERED` / `EXITED` alerts over Supabase Realtime.
 - **Tiered Breach Alarms:**
   - **Outside Safe Zone (`ORANGE`):** Plays a single alert chime and shows a banner once on exit; flashes `"ORANGE ZONE ALERT"` once and displays `[ ORANGE ALERT ]` on the OLED.
@@ -42,7 +42,7 @@
 |  WEB DASHBOARD (/frontend)                                        |
 |  Next.js 14 App Router + Tailwind CSS + React-Leaflet + Geoman    |
 |  - 70% World Atlas map (graticule, marker, trail, polygon draw)   |
-|  - 30% Sidebar (source switch, telemetry, OLED ping, zones, feed) |
+|  - 30% Sidebar (live tracker status, telemetry, OLED ping, zones, feed) |
 +-------------------------------------------------------------------+
 ```
 
@@ -141,4 +141,4 @@ curl -X POST "https://your-project.supabase.co/rest/v1/rpc/evaluate_telemetry" \
 
 - **Database ([`supabase/schema.sql`](./supabase/schema.sql)):** Stores `devices`, `geofences` (`SAFE_ZONE` | `RESTRICTED`), `telemetry_logs`, and `alerts`. `evaluate_telemetry` checks `RESTRICTED` containment first (`RED`, repeating `alert_ping`), then verifies active `SAFE_ZONE` containment (`ORANGE`, single `alert_ping` on exit), logs state transitions into `alerts`, updates `devices`, and returns `{ status, alarm_level, zone_name, alert_ping, fallback_zone }`. `create_geofence` normalizes polygon winding via `ST_ForcePolygonCCW`.
 - **Firmware ([`firmware/src/main.cpp`](./firmware/src/main.cpp)):** Runs a non-blocking loop polling `Serial2` (`TinyGPSPlus`), refreshing the SSD1306 display every `250 ms`, retrying Wi-Fi every `10 s`, and posting telemetry every `4 s`. Always sends `apikey` and adds `Authorization: Bearer` only for `eyJ...` JWT keys.
-- **Dashboard ([`frontend/src/components/DashboardClient.tsx`](./frontend/src/components/DashboardClient.tsx)):** Subscribes to `postgres_changes` across all 4 tables (with a 4-second fallback poll), renders the Leaflet map via `next/dynamic` (`ssr: false`), synthesizes tiered Web Audio alarms ([`alarm.ts`](./frontend/src/lib/alarm.ts)), and persists new drawn polygons via [`CreateZoneModal.tsx`](./frontend/src/components/CreateZoneModal.tsx).
+- **Dashboard ([`frontend/src/components/DashboardClient.tsx`](./frontend/src/components/DashboardClient.tsx)):** Streams browser geolocation (`navigator.geolocation.watchPosition`) under `DEFAULT_DEVICE_ID` (`esp32-01`), subscribes to `postgres_changes` across all 4 tables (with a 4-second fallback poll), renders the Leaflet map via `next/dynamic` (`ssr: false`), synthesizes tiered Web Audio alarms ([`alarm.ts`](./frontend/src/lib/alarm.ts)), and persists new drawn polygons via [`CreateZoneModal.tsx`](./frontend/src/components/CreateZoneModal.tsx).

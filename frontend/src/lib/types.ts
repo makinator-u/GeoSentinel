@@ -2,7 +2,7 @@ export type DeviceStatus = "SAFE" | "BREACH";
 export type AlarmLevel = "NONE" | "ORANGE" | "RED";
 export type GeofenceType = "SAFE_ZONE" | "RESTRICTED";
 export type AlertEventType = "ENTERED" | "EXITED";
-export type TrackingSource = "esp32-01" | "host-device";
+export type TrackingSource = "esp32-01";
 
 export interface GeoJsonPolygon {
   type: "Polygon";

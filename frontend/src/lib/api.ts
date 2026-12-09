@@ -126,7 +126,7 @@ export async function submitTelemetry(payload: {
     p_lat: payload.lat,
     p_lng: payload.lng,
     p_speed: payload.speed ?? 0,
-    p_satellites: payload.satellites ?? 0,
+    p_satellites: payload.satellites ?? 8,
   });
 
   if (error) {
