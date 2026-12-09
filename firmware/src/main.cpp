@@ -9,6 +9,7 @@
 #include <Adafruit_SSD1306.h>
 #include <ArduinoJson.h>
 #include <math.h>
+#include <time.h>
 
 #include "config.h"
 #include "secrets.h"
@@ -19,12 +20,14 @@ Adafruit_SSD1306 display(OLED_WIDTH, OLED_HEIGHT, &Wire, -1);
 Preferences prefs;
 
 // Runtime state
-String currentStatus = "SAFE";
+String currentStatus = SIMULATE_GPS_IF_NO_FIX ? "SAFE" : "NO FIX";
 String currentAlarmLevel = "NONE";
-String currentZone = "Initializing";
+String currentZone = SIMULATE_GPS_IF_NO_FIX ? "Initializing" : "Acquiring GPS";
 String activePingTitle = "REMOTE PING ALERT!";
+String resolvedWifiSsid = WIFI_SSID;
 bool cloudOk = false;
 bool hasOled = false;
+bool timeConfigured = false;
 
 double currentLat = DEFAULT_FALLBACK_LAT;
 double currentLng = DEFAULT_FALLBACK_LNG;
@@ -43,6 +46,32 @@ unsigned long lastWifiAttemptMs = 0;
 unsigned long lastOledDrawMs = 0;
 unsigned long pingAlertUntilMs = 0;
 unsigned long simTick = 0;
+unsigned long wifiRetryCount = 0;
+
+static void drainGpsSerial() {
+  while (gpsSerial.available() > 0) {
+    gps.encode(gpsSerial.read());
+  }
+}
+
+static String normalizeHotspotName(String s) {
+  // iOS Personal Hotspot names often use curly apostrophes (U+2018 / U+2019).
+  s.replace("\xE2\x80\x99", "'");
+  s.replace("\xE2\x80\x98", "'");
+  return s;
+}
+
+static bool formatUtcIso8601(char *buf, size_t len) {
+  time_t nowSec = time(nullptr);
+  if (nowSec < 1700000000) {
+    return false;
+  }
+  struct tm utcTm;
+  if (!gmtime_r(&nowSec, &utcTm)) {
+    return false;
+  }
+  return strftime(buf, len, "%Y-%m-%dT%H:%M:%SZ", &utcTm) > 0;
+}
 
 static double haversineMeters(double lat1, double lng1, double lat2, double lng2) {
   const double R = 6371000.0;
@@ -80,26 +109,65 @@ static void saveFallbackToPrefs(double lat, double lng, double radiusM) {
   prefs.end();
 }
 
-static void maintainWifiNonBlocking() {
-  if (WiFi.status() == WL_CONNECTED) {
+static void resolveHotspotSsid() {
+  drainGpsSerial();
+  int found = WiFi.scanNetworks(false, false, false, 150);
+  drainGpsSerial();
+  if (found <= 0) {
+    WiFi.scanDelete();
     return;
   }
+
+  String targetNormalized = normalizeHotspotName(String(WIFI_SSID));
+  for (int i = 0; i < found; i++) {
+    String candidate = WiFi.SSID(i);
+    if (candidate == WIFI_SSID || normalizeHotspotName(candidate) == targetNormalized) {
+      resolvedWifiSsid = candidate;
+      Serial.printf("[WiFi] Matched hotspot SSID: %s (%ld dBm)\n",
+                    resolvedWifiSsid.c_str(), static_cast<long>(WiFi.RSSI(i)));
+      break;
+    }
+  }
+  WiFi.scanDelete();
+}
+
+static void maintainWifiNonBlocking() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!timeConfigured) {
+      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      timeConfigured = true;
+      Serial.printf("[WiFi] Connected | IP: %s | RSSI: %ld dBm\n",
+                    WiFi.localIP().toString().c_str(), static_cast<long>(WiFi.RSSI()));
+    }
+    return;
+  }
+
+  timeConfigured = false;
   unsigned long now = millis();
   if (now - lastWifiAttemptMs >= WIFI_RECONNECT_INTERVAL_MS || lastWifiAttemptMs == 0) {
     lastWifiAttemptMs = now;
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    Serial.printf("[WiFi] Connecting to %s...\n", WIFI_SSID);
+
+    if (wifiRetryCount > 0) {
+      WiFi.disconnect(false, false);
+      if ((wifiRetryCount % 2) == 1) {
+        resolveHotspotSsid();
+      }
+    }
+
+    WiFi.begin(resolvedWifiSsid.c_str(), WIFI_PASSWORD);
+    wifiRetryCount++;
+    Serial.printf("[WiFi] Connecting to %s (attempt %lu)...\n",
+                  resolvedWifiSsid.c_str(), wifiRetryCount);
   }
 }
 
 static void updateGpsReading() {
-  while (gpsSerial.available() > 0) {
-    gps.encode(gpsSerial.read());
-  }
+  drainGpsSerial();
 
   currentSats = gps.satellites.isValid() ? static_cast<int>(gps.satellites.value()) : 0;
-  hasRealFix = gps.location.isValid() && gps.location.age() < 5000;
+  hasRealFix = gps.location.isValid() &&
+               gps.location.age() < GPS_FIX_MAX_AGE_MS &&
+               !(fabs(gps.location.lat()) < 0.000001 && fabs(gps.location.lng()) < 0.000001);
 
   if (hasRealFix) {
     currentLat = gps.location.lat();
@@ -127,11 +195,90 @@ static void evaluateOfflineFallback() {
   }
 }
 
+static int sendSupabaseRequest(const String &path,
+                               const char *method,
+                               const String &payload,
+                               String &responseBody,
+                               const char *preferHeader = nullptr) {
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  String endpoint = String(SUPABASE_URL) + path;
+  if (!http.begin(client, endpoint)) {
+    Serial.println("[HTTP] Failed to initialize HTTPS client.");
+    return -1;
+  }
+
+  http.setReuse(false);
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("apikey", SUPABASE_ANON_KEY);
+  if (String(SUPABASE_ANON_KEY).startsWith("eyJ")) {
+    http.addHeader("Authorization", String("Bearer ") + SUPABASE_ANON_KEY);
+  }
+  if (preferHeader != nullptr) {
+    http.addHeader("Prefer", preferHeader);
+  }
+
+  int httpCode = http.sendRequest(method, payload);
+  if (httpCode > 0) {
+    responseBody = http.getString();
+  }
+  http.end();
+  drainGpsSerial();
+  return httpCode;
+}
+
+static void postNoFixHeartbeat() {
+  currentStatus = "NO FIX";
+  currentAlarmLevel = "NONE";
+  currentZone = "Acquiring GPS";
+
+  if (WiFi.status() != WL_CONNECTED) {
+    cloudOk = false;
+    return;
+  }
+
+  JsonDocument reqDoc;
+  reqDoc["satellites"] = currentSats;
+  reqDoc["last_zone"] = "Acquiring GPS";
+  char isoBuf[32];
+  if (formatUtcIso8601(isoBuf, sizeof(isoBuf))) {
+    reqDoc["last_seen"] = isoBuf;
+  }
+
+  String payload;
+  serializeJson(reqDoc, payload);
+
+  String responseBody;
+  String path = String("/rest/v1/devices?id=eq.") + DEVICE_ID;
+  int httpCode = sendSupabaseRequest(path, "PATCH", payload, responseBody, "return=representation");
+
+  if (httpCode >= 200 && httpCode < 300) {
+    cloudOk = true;
+    JsonDocument resDoc;
+    if (!deserializeJson(resDoc, responseBody) && resDoc.is<JsonArray>() && resDoc.size() > 0) {
+      bool pendingPing = resDoc[0]["pending_ping"] | false;
+      if (pendingPing) {
+        String clearBody;
+        sendSupabaseRequest(path, "PATCH", "{\"pending_ping\":false}", clearBody);
+        activePingTitle = "REMOTE PING ALERT!";
+        pingAlertUntilMs = millis() + PING_FLASH_DURATION_MS;
+        Serial.println("[PING] Remote ping received while acquiring GPS");
+      }
+    }
+    Serial.printf("[HEARTBEAT] Online via WiFi | Waiting for GPS (sats: %d)\n", currentSats);
+  } else {
+    Serial.printf("[HEARTBEAT] PATCH failed, code: %d\n", httpCode);
+    cloudOk = false;
+  }
+}
+
 static void postTelemetry() {
   if (!hasRealFix && !SIMULATE_GPS_IF_NO_FIX) {
-    cloudOk = false;
-    currentStatus = "NO FIX";
-    currentZone = "Waiting for GPS";
+    postNoFixHeartbeat();
     return;
   }
 
@@ -140,26 +287,6 @@ static void postTelemetry() {
     evaluateOfflineFallback();
     return;
   }
-
-  WiFiClientSecure client;
-  client.setInsecure();
-  client.setTimeout(10000);
-
-  HTTPClient http;
-  String endpoint = String(SUPABASE_URL) + "/rest/v1/rpc/evaluate_telemetry";
-  if (!http.begin(client, endpoint)) {
-    Serial.println("[HTTP] Failed to initialize HTTPS client.");
-    cloudOk = false;
-    evaluateOfflineFallback();
-    return;
-  }
-
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("apikey", SUPABASE_ANON_KEY);
-  if (String(SUPABASE_ANON_KEY).startsWith("eyJ")) {
-    http.addHeader("Authorization", String("Bearer ") + SUPABASE_ANON_KEY);
-  }
-  http.setTimeout(10000);
 
   JsonDocument reqDoc;
   reqDoc["p_device_id"] = DEVICE_ID;
@@ -171,9 +298,10 @@ static void postTelemetry() {
   String payload;
   serializeJson(reqDoc, payload);
 
-  int httpCode = http.POST(payload);
+  String responseBody;
+  int httpCode = sendSupabaseRequest("/rest/v1/rpc/evaluate_telemetry", "POST", payload, responseBody);
+
   if (httpCode >= 200 && httpCode < 300) {
-    String responseBody = http.getString();
     JsonDocument resDoc;
     DeserializationError err = deserializeJson(resDoc, responseBody);
     if (!err) {
@@ -215,8 +343,6 @@ static void postTelemetry() {
     cloudOk = false;
     evaluateOfflineFallback();
   }
-
-  http.end();
 }
 
 static void renderOled() {
@@ -253,12 +379,12 @@ static void renderOled() {
   display.setTextColor(SSD1306_WHITE);
   display.setTextSize(1);
 
-  // Row 1: Top bar -> WIFI:OK CLOUD:OK + SAT:08
+  // Row 1: Top bar -> WIFI:OK CLD:OK SAT:08
   bool wifiOk = (WiFi.status() == WL_CONNECTED);
   char topBar[24];
   if (wifiOk) {
     snprintf(topBar, sizeof(topBar), "WIFI:OK %s SAT:%02d",
-             cloudOk ? "CLD:OK" : "OFFLINE", currentSats);
+             cloudOk ? "CLD:OK" : "CLD:NO", currentSats);
   } else {
     snprintf(topBar, sizeof(topBar), "WIFI:NO OFFLIN SAT:%02d", currentSats);
   }
@@ -274,7 +400,7 @@ static void renderOled() {
     if (SIMULATE_GPS_IF_NO_FIX) {
       display.printf("SIM:%.4f,%.4f", currentLat, currentLng);
     } else {
-      display.print("Waiting for sky view");
+      display.print("Need open sky view");
     }
   } else {
     display.setCursor(0, 13);
@@ -306,6 +432,11 @@ static void renderOled() {
     display.setCursor(xPos, 38);
     display.print(label);
     display.setTextColor(SSD1306_WHITE);
+  } else if (currentStatus == "NO FIX") {
+    display.drawRect(0, 32, OLED_WIDTH, 20, SSD1306_WHITE);
+    display.setTextSize(2);
+    display.setCursor(4, 35);
+    display.print("[ NO FIX ]");
   } else {
     display.drawRect(0, 32, OLED_WIDTH, 20, SSD1306_WHITE);
     display.setTextSize(2);
@@ -345,7 +476,13 @@ void setup() {
     Serial.println("[OLED] SSD1306 not detected at 0x3C.");
   }
 
+  gpsSerial.setRxBufferSize(GPS_UART_RX_BUFFER_SIZE);
   gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
   maintainWifiNonBlocking();
 }
 

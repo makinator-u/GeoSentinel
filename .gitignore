@@ -18,6 +18,7 @@ pnpm-debug.log*
 .vscode/launch.json
 .vscode/ipch/
 firmware/include/secrets.h
+firmware/GeoSentinel_Tracker.ino
 
 # macOS & Editors
 .DS_Store
