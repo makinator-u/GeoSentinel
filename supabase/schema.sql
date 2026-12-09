@@ -131,7 +131,7 @@ END $$;
 -- 4. Spatial RPC Functions (PostgREST /rest/v1/rpc/...)
 -- Alarm rules:
 --   * Inside RESTRICTED zone -> status='BREACH', alarm_level='RED', alert_ping=true REPEATING every sync
---   * Outside active SAFE_ZONE -> status='BREACH', alarm_level='ORANGE', alert_ping=true ONCE on entry
+--   * Outside active SAFE_ZONE -> status='BREACH', alarm_level='ORANGE', alert_ping=true REPEATING every sync
 --   * Inside SAFE_ZONE / safe -> status='SAFE', alarm_level='NONE', alert_ping=manual pending_ping
 CREATE OR REPLACE FUNCTION public.evaluate_telemetry(
   p_device_id text,
@@ -216,9 +216,8 @@ BEGIN
     v_new_status := 'BREACH';
     v_alarm_level := 'ORANGE';
     v_zone_name := 'Outside Safe Zone';
-    -- Orange alert alarm pings ONCE when transitioning out of safe zone (or if manual ping queued)
-    v_should_alert_ping := (COALESCE(v_prev_alarm_level, 'NONE') IS DISTINCT FROM 'ORANGE')
-                           OR COALESCE(v_was_pending_ping, false);
+    -- Orange alert alarm repeats on every telemetry cycle while outside active safe zone
+    v_should_alert_ping := true;
   ELSE
     v_new_status := 'SAFE';
     v_alarm_level := 'NONE';
@@ -231,10 +230,10 @@ BEGIN
      OR COALESCE(v_prev_alarm_level, 'NONE') IS DISTINCT FROM v_alarm_level THEN
     IF v_alarm_level = 'RED' THEN
       v_event_type := 'ENTERED';
-      v_message := p_device_id || ' entered restricted zone "' || v_zone_name || '" (RED ALARM)';
+      v_message := 'Device is in restricted zone';
     ELSIF v_alarm_level = 'ORANGE' THEN
       v_event_type := 'EXITED';
-      v_message := p_device_id || ' exited active safe zone (ORANGE ALERT)';
+      v_message := 'Device is in unsafe zone. Return to safe zone.';
     ELSE
       IF v_safe_name IS NOT NULL THEN
         v_event_type := 'ENTERED';

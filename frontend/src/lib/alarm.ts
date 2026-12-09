@@ -23,7 +23,7 @@ export function unlockAlarmAudio(): void {
 }
 
 /**
- * Single gentle two-tone chime for Out-of-Safe-Zone (ORANGE alert, plays once).
+ * Two-tone chime for Out-of-Safe-Zone breach (ORANGE alert, repeats every cycle).
  */
 export function playOrangeAlertPing(): void {
   const ctx = getAudioContext();

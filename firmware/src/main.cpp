@@ -23,6 +23,7 @@ String currentStatus = "SAFE";
 String currentAlarmLevel = "NONE";
 String currentZone = "Initializing";
 String activePingTitle = "REMOTE PING ALERT!";
+String activePingMessage = "";
 bool cloudOk = false;
 bool hasOled = false;
 
@@ -41,6 +42,7 @@ double fallbackRadiusM = DEFAULT_FALLBACK_RADIUS_M;
 unsigned long lastTelemetryMs = 0;
 unsigned long lastWifiAttemptMs = 0;
 unsigned long lastOledDrawMs = 0;
+unsigned long pingAlertStartedMs = 0;
 unsigned long pingAlertUntilMs = 0;
 unsigned long simTick = 0;
 
@@ -183,16 +185,26 @@ static void postTelemetry() {
       currentZone = resDoc["zone_name"] | "Unknown";
       bool alertPing = resDoc["alert_ping"] | false;
 
-      if (alertPing) {
+      if (alertPing || currentAlarmLevel == "RED" || currentAlarmLevel == "ORANGE") {
         if (currentAlarmLevel == "RED") {
-          activePingTitle = "RED ZONE ALARM!!";
+          activePingTitle = "[ !! RED ALARM !! ]";
+          activePingMessage = "DEVICE IN RESTRICTED ZONE";
         } else if (currentAlarmLevel == "ORANGE") {
-          activePingTitle = "ORANGE ZONE ALERT";
+          activePingTitle = "[ ORANGE ALERT ]";
+          activePingMessage = "UNSAFE ZONE - RETURN TO SAFE ZONE";
         } else {
           activePingTitle = "REMOTE PING ALERT!";
+          activePingMessage = currentZone;
         }
-        pingAlertUntilMs = millis() + PING_FLASH_DURATION_MS;
-        Serial.printf("[PING] %s (%s)\n", activePingTitle.c_str(), currentZone.c_str());
+        unsigned long nowMs = millis();
+        if (nowMs >= pingAlertUntilMs) {
+          pingAlertStartedMs = nowMs;
+        }
+        pingAlertUntilMs = nowMs + PING_FLASH_DURATION_MS;
+        Serial.printf("[PING] %s | %s (%s)\n",
+                      activePingTitle.c_str(),
+                      activePingMessage.c_str(),
+                      currentZone.c_str());
       }
 
       if (resDoc["fallback_zone"].is<JsonObject>()) {
@@ -219,6 +231,28 @@ static void postTelemetry() {
   http.end();
 }
 
+static void drawCenteredOrScrollingLine(int16_t y, const String &msg, unsigned long elapsedMs) {
+  const int maxChars = 21;
+  int len = static_cast<int>(msg.length());
+  if (len <= maxChars) {
+    int16_t x = max(0, (OLED_WIDTH - len * 6) / 2);
+    display.setCursor(x, y);
+    display.print(msg);
+    return;
+  }
+
+  String padded = msg + "   ";
+  int paddedLen = static_cast<int>(padded.length());
+  int offset = static_cast<int>((elapsedMs / OLED_REFRESH_INTERVAL_MS) % paddedLen);
+  String windowStr;
+  windowStr.reserve(maxChars);
+  for (int i = 0; i < maxChars; i++) {
+    windowStr += padded[(offset + i) % paddedLen];
+  }
+  display.setCursor(0, y);
+  display.print(windowStr);
+}
+
 static void renderOled() {
   if (!hasOled) return;
 
@@ -228,7 +262,7 @@ static void renderOled() {
   display.clearDisplay();
   display.setTextWrap(false);
 
-  // Full-screen Remote Ping Alert override for 5 seconds
+  // Full-screen Alert / Remote Ping override (repeats every 4s cycle in breach)
   if (now < pingAlertUntilMs) {
     if (flashPhase) {
       display.fillScreen(SSD1306_WHITE);
@@ -239,13 +273,10 @@ static void renderOled() {
       display.drawRect(0, 0, OLED_WIDTH, OLED_HEIGHT, SSD1306_WHITE);
     }
     display.setTextSize(1);
-    int16_t titleX = max(0, (OLED_WIDTH - static_cast<int>(activePingTitle.length() * 6)) / 2);
-    display.setCursor(titleX, 16);
-    display.println(activePingTitle);
-    String subLine = currentZone.substring(0, min(21, static_cast<int>(currentZone.length())));
-    int16_t subX = max(0, (OLED_WIDTH - static_cast<int>(subLine.length() * 6)) / 2);
-    display.setCursor(subX, 34);
-    display.println(subLine);
+    unsigned long elapsed = now - pingAlertStartedMs;
+    drawCenteredOrScrollingLine(10, activePingTitle, elapsed);
+    drawCenteredOrScrollingLine(28, activePingMessage, elapsed);
+    drawCenteredOrScrollingLine(46, currentZone, elapsed);
     display.display();
     return;
   }
@@ -313,14 +344,20 @@ static void renderOled() {
     display.print("[ SAFE ]");
   }
 
-  // Row 4: Zone Name
+  // Row 4: Alarm message or Zone Name
   display.setTextSize(1);
-  display.setCursor(0, 55);
-  String zoneLine = "Zone: " + currentZone;
-  if (zoneLine.length() > 21) {
-    zoneLine = zoneLine.substring(0, 21);
+  if (currentAlarmLevel == "RED") {
+    drawCenteredOrScrollingLine(55, "DEVICE IN RESTRICTED ZONE", now);
+  } else if (currentAlarmLevel == "ORANGE") {
+    drawCenteredOrScrollingLine(55, "UNSAFE ZONE - RETURN TO SAFE ZONE", now);
+  } else {
+    display.setCursor(0, 55);
+    String zoneLine = "Zone: " + currentZone;
+    if (zoneLine.length() > 21) {
+      zoneLine = zoneLine.substring(0, 21);
+    }
+    display.print(zoneLine);
   }
-  display.print(zoneLine);
 
   display.display();
 }

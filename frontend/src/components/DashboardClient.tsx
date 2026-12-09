@@ -83,13 +83,14 @@ export default function DashboardClient() {
   const [error, setError] = useState<string | null>(null);
   const [realtimeLive, setRealtimeLive] = useState(false);
 
-  // Alarm sound & ping counters (Orange = once on exit; Red = repeating in restricted)
+  // Alarm sound & ping counters (both RED and ORANGE repeat every 4s cycle)
   const [soundEnabled, setSoundEnabled] = useState(true);
   const soundEnabledRef = useRef(soundEnabled);
   soundEnabledRef.current = soundEnabled;
 
-  const [orangeAlertPinged, setOrangeAlertPinged] = useState(false);
+  const [orangeAlarmCount, setOrangeAlarmCount] = useState(0);
   const [redAlarmCount, setRedAlarmCount] = useState(0);
+  const lastChimeAtRef = useRef<number>(0);
   const lastTrackedStateRef = useRef<{
     level: AlarmLevel;
     lastSeen: string | null;
@@ -139,16 +140,39 @@ export default function DashboardClient() {
     }
   }, []);
 
+  const triggerAlarmCycle = useCallback(
+    (level: "RED" | "ORANGE", immediate: boolean) => {
+      const now = Date.now();
+      if (!immediate && now - lastChimeAtRef.current < 3000) {
+        return;
+      }
+      lastChimeAtRef.current = now;
+      if (level === "RED") {
+        setRedAlarmCount((c) => c + 1);
+        if (soundEnabledRef.current) {
+          playRedAlarmPing();
+        }
+      } else {
+        setOrangeAlarmCount((c) => c + 1);
+        if (soundEnabledRef.current) {
+          playOrangeAlertPing();
+        }
+      }
+    },
+    []
+  );
+
   // Initial load
   useEffect(() => {
     setLoading(true);
-    setOrangeAlertPinged(false);
+    setOrangeAlarmCount(0);
     setRedAlarmCount(0);
+    lastChimeAtRef.current = 0;
     lastTrackedStateRef.current = null;
     loadData();
   }, [loadData]);
 
-  // Evaluate tiered Orange (once) & Red (repeating) alarm pings on device updates
+  // Evaluate repeating ORANGE & RED alarm pings on device updates
   useEffect(() => {
     const dev = data?.device ?? null;
     if (!dev || dev.id !== DEFAULT_DEVICE_ID) return;
@@ -163,7 +187,7 @@ export default function DashboardClient() {
         lastSeen: nextLastSeen,
       };
       if (nextLevel === "ORANGE") {
-        setOrangeAlertPinged(true);
+        setOrangeAlarmCount(1);
       } else if (nextLevel === "RED") {
         setRedAlarmCount(1);
       }
@@ -175,22 +199,16 @@ export default function DashboardClient() {
 
     if (nextLevel === "ORANGE") {
       setRedAlarmCount(0);
-      if (levelChanged) {
-        setOrangeAlertPinged(true);
-        if (soundEnabledRef.current) {
-          playOrangeAlertPing();
-        }
+      if (levelChanged || newSyncArrived) {
+        triggerAlarmCycle("ORANGE", levelChanged);
       }
     } else if (nextLevel === "RED") {
-      setOrangeAlertPinged(false);
+      setOrangeAlarmCount(0);
       if (levelChanged || newSyncArrived) {
-        setRedAlarmCount((c) => c + 1);
-        if (soundEnabledRef.current) {
-          playRedAlarmPing();
-        }
+        triggerAlarmCycle("RED", levelChanged);
       }
     } else {
-      setOrangeAlertPinged(false);
+      setOrangeAlarmCount(0);
       setRedAlarmCount(0);
     }
 
@@ -198,24 +216,26 @@ export default function DashboardClient() {
       level: nextLevel,
       lastSeen: nextLastSeen,
     };
-  }, [data?.device]);
+  }, [data?.device, triggerAlarmCycle]);
 
   const device = data?.device ?? null;
   const currentAlarmLevel = resolveDeviceAlarmLevel(device);
 
-  // Repeat RED alarm every 4 seconds while device is actively streaming in a restricted zone
+  // Repeat RED and ORANGE alarms every 4 seconds while streaming in breach
   useEffect(() => {
-    if (currentAlarmLevel !== "RED" || nodeStatus !== "streaming") return;
+    if (
+      (currentAlarmLevel !== "RED" && currentAlarmLevel !== "ORANGE") ||
+      nodeStatus !== "streaming"
+    ) {
+      return;
+    }
 
     const repeatId = setInterval(() => {
-      setRedAlarmCount((c) => c + 1);
-      if (soundEnabledRef.current) {
-        playRedAlarmPing();
-      }
+      triggerAlarmCycle(currentAlarmLevel, false);
     }, 4000);
 
     return () => clearInterval(repeatId);
-  }, [currentAlarmLevel, nodeStatus]);
+  }, [currentAlarmLevel, nodeStatus, triggerAlarmCycle]);
 
   // Supabase Realtime subscriptions + 4-second fallback poll
   useEffect(() => {
@@ -636,14 +656,15 @@ export default function DashboardClient() {
         </div>
       </header>
 
-      {/* Tiered Alarm Banner: RED (Repeating) vs ORANGE (Once) */}
+      {/* Repeating Alarm Banners: RED (Restricted) & ORANGE (Unsafe Zone) */}
       {currentAlarmLevel === "RED" && (
         <div className="flex items-center justify-between gap-2 border-b border-[#FECACA] bg-[#FEF2F2] px-5 py-2 text-xs text-[#B91C1C]">
           <div className="flex items-center gap-2 font-semibold">
             <ShieldAlert className="h-4 w-4 shrink-0 text-[#DC2626] animate-pulse" />
             <span>
-              RED ALARM — Tracker inside restricted zone &ldquo;
-              {device?.last_zone}&rdquo; (Repeating Alarm Ping #{Math.max(1, redAlarmCount)})
+              RED ALARM — Device is in restricted zone
+              {device?.last_zone ? ` (${device.last_zone})` : ""} &bull; Repeating Ping #
+              {Math.max(1, redAlarmCount)}
             </span>
           </div>
           <span className="rounded-full bg-[#DC2626] px-2.5 py-0.5 text-[10px] font-bold uppercase text-white animate-pulse">
@@ -654,15 +675,15 @@ export default function DashboardClient() {
 
       {currentAlarmLevel === "ORANGE" && (
         <div className="flex items-center justify-between gap-2 border-b border-[#FED7AA] bg-[#FFF7ED] px-5 py-2 text-xs text-[#C2410C]">
-          <div className="flex items-center gap-2 font-medium">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-[#EA580C]" />
+          <div className="flex items-center gap-2 font-semibold">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-[#EA580C] animate-pulse" />
             <span>
-              ORANGE ALERT — Tracker exited active safe zone (
-              {orangeAlertPinged ? "Alert Pinged Once" : "Outside Safe Zone"})
+              ORANGE ALERT — Device is in unsafe zone. Return to safe zone. &bull;
+              Repeating Ping #{Math.max(1, orangeAlarmCount)}
             </span>
           </div>
-          <span className="rounded-full border border-[#FED7AA] bg-white px-2.5 py-0.5 text-[10px] font-semibold uppercase text-[#EA580C]">
-            Ping Once
+          <span className="rounded-full bg-[#EA580C] px-2.5 py-0.5 text-[10px] font-bold uppercase text-white animate-pulse">
+            Repeating
           </span>
         </div>
       )}
@@ -737,6 +758,16 @@ export default function DashboardClient() {
                     {device?.last_zone || "Waiting for fix..."}
                   </span>
                 </p>
+                {currentAlarmLevel === "RED" && (
+                  <p className="text-xs font-medium text-[#B91C1C] mt-1">
+                    Device is in restricted zone
+                  </p>
+                )}
+                {currentAlarmLevel === "ORANGE" && (
+                  <p className="text-xs font-medium text-[#C2410C] mt-1">
+                    Device is in unsafe zone. Return to safe zone.
+                  </p>
+                )}
               </div>
 
               <span
@@ -1018,6 +1049,13 @@ export default function DashboardClient() {
                         ? "bg-[#EA580C] text-white"
                         : "bg-[#16A34A] text-white";
 
+                  const alertDescription =
+                    alertLevel === "RED"
+                      ? "Device is in restricted zone"
+                      : alertLevel === "ORANGE"
+                        ? "Device is in unsafe zone. Return to safe zone."
+                        : alert.message;
+
                   return (
                     <li
                       key={alert.id}
@@ -1039,7 +1077,7 @@ export default function DashboardClient() {
                         </span>
                       </div>
                       <p className="mt-1.5 text-[#1C1917] leading-snug">
-                        {alert.message}
+                        {alertDescription}
                       </p>
                       <div className="mt-1 font-mono text-[10px] text-[#57534E]">
                         {alert.lat.toFixed(5)}, {alert.lng.toFixed(5)}

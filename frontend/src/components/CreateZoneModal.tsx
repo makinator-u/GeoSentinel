@@ -100,7 +100,7 @@ export default function CreateZoneModal({
                   Safe Zone
                 </div>
                 <span className="text-[11px] opacity-85">
-                  Orange alert once if exited
+                  Orange alert repeating if exited
                 </span>
               </button>
 

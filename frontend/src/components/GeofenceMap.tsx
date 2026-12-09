@@ -513,9 +513,9 @@ export default function GeofenceMap({
                     }
                   >
                     {alarmLevel === "RED"
-                      ? "RED ALARM"
+                      ? "RED ALARM — Device is in restricted zone"
                       : alarmLevel === "ORANGE"
-                        ? "ORANGE ALERT"
+                        ? "ORANGE ALERT — Device is in unsafe zone. Return to safe zone."
                         : "SAFE"}
                   </span>
                 </div>
